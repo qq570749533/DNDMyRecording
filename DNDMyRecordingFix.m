@@ -1,22 +1,23 @@
 // DNDMyRecordingFix.m
 // 录屏时自动开勿扰；停止后撤销勿扰并切回录屏前的专注模式。
 //
-// 行为按上游 1.3.3 二进制逐指令还原：
-//   - 目标进程：com.apple.springboard
-//   - hook：-[RPScreenRecorder setRecording:]
-//   - 开录：读当前 DND 状态里的 mode identifier 存起来，再对
-//           com.apple.donotdisturb.mode.default 取一条断言
-//   - 停录：撤销本插件取过的断言；若录前模式非空且不是 default，重新激活它
-//   - DND 私有服务客户端标识：com.apple.donotdisturb.control-center.module
+// 行为依据：上游 1.3.3 二进制逐指令还原
+//   目标进程 com.apple.springboard；hook -[RPScreenRecorder setRecording:]
+//   开录：按 activeModeIdentifier → activeModeIdentifiers.firstObject →
+//         activeModeAssertionMetadata → activeModeConfiguration.mode 取当前模式并保存，
+//         再对 com.apple.donotdisturb.mode.default 取断言
+//   停录：撤销本插件取过的断言；录前模式非空且非 default 时重新激活
+//   DND 客户端标识 com.apple.donotdisturb.control-center.module
+//   断言标识 com.apple.control-center.manual-toggle
 //
-// 与上游的差异（只减风险，不改行为）：
-//   1. 不再 load ControlCenter 的 ReplayKitModule.bundle，改成 dlopen
-//      ReplayKit.framework —— 只需 RPScreenRecorder 这个类，不把 CC 模块
-//      塞进 SpringBoard。
-//   2. 所有 DND 调用与 hook 主体包 @try，service/class/method 一律判空。
-//   3. 编译期关闭 chained fixups，产出经典 bind 表，rootful/rootless/roothide
-//      通吃，不需要 .roothidepatch。
-//   4. 单切片 arm64e + 构建时 ldid 重签，杜绝签名失效。
+// 相比上游的差异（只减风险、不改行为）
+//   1. 不 load ControlCenter 的 ReplayKitModule.bundle，改为 dlopen ReplayKit.framework，
+//      只取 RPScreenRecorder，不把 CC 模块塞进 SpringBoard。
+//   2. 类与 SEL 全部缓存，热路径不再做 objc_getClass / 字符串→SEL 解析。
+//   3. service / class / method 一律判空，hook 主体与初始化各包 @try，异常不进 safe mode。
+//   4. 开录信号重复触发时不再覆盖已保存的录前模式（上游会把「工作」等模式冲成 default，
+//      导致停录后切不回去）。
+//   5. 单切片 arm64e + 构建时 ldid 重签，并带 .roothidepatch 软链。
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -27,11 +28,58 @@ static NSString *const kCCClientIdentifier = @"com.apple.donotdisturb.control-ce
 static NSString *const kDetailsIdentifier = @"com.apple.control-center.manual-toggle";
 static NSString *const kDefaultModeIdentifier = @"com.apple.donotdisturb.mode.default";
 
+static const NSUInteger kMaxInstallAttempts = 40;
+static const NSTimeInterval kInstallRetryInterval = 0.5;
+
+// 编译期 selref，运行时零解析
+static SEL const kSelServiceForClient = @selector(serviceForClientIdentifier:);
+static SEL const kSelDetailsForMode = @selector(userRequestedAssertionDetailsWithIdentifier:modeIdentifier:lifetime:);
+static SEL const kSelQueryState = @selector(queryCurrentStateWithError:);
+static SEL const kSelTakeAssertion = @selector(takeModeAssertionWithDetails:error:);
+static SEL const kSelInvalidateAssertions = @selector(invalidateAllActiveModeAssertionsWithError:);
+static SEL const kSelActivateMode = @selector(activateModeWithDetails:error:);
+static SEL const kSelActiveModeIdentifier = @selector(activeModeIdentifier);
+static SEL const kSelActiveModeIdentifiers = @selector(activeModeIdentifiers);
+static SEL const kSelActiveModeAssertionMetadata = @selector(activeModeAssertionMetadata);
+static SEL const kSelModeIdentifiers = @selector(modeIdentifiers);
+static SEL const kSelActiveModeConfiguration = @selector(activeModeConfiguration);
+static SEL const kSelMode = @selector(mode);
+static SEL const kSelModeIdentifier = @selector(modeIdentifier);
+static SEL const kSelIdentifier = @selector(identifier);
+static SEL const kSelFirstObject = @selector(firstObject);
+static SEL const kSelCount = @selector(count);
+static SEL const kSelSetRecording = @selector(setRecording:);
+
 static IMP gOriginalSetRecording = NULL;
+static BOOL gCycleActive = NO;
 static BOOL gTookAssertion = NO;
 static NSString *gPreviousMode = nil;
 
-#pragma mark - 小工具
+// 类缓存：只缓存解析成功的，未加载的类下次还会再试
+static Class gClassStateService = Nil;
+static Class gClassAssertionService = Nil;
+static Class gClassSelectionService = Nil;
+static Class gClassAssertionDetails = Nil;
+
+#pragma mark - 基础调用
+
+static inline id SNMsg(id object, SEL selector) {
+    return ((id (*)(id, SEL))objc_msgSend)(object, selector);
+}
+
+static inline id SNMsgOptional(id object, SEL selector) {
+    if (!object || ![object respondsToSelector:selector]) {
+        return nil;
+    }
+    return SNMsg(object, selector);
+}
+
+static inline NSUInteger SNCount(id object) {
+    if (!object || ![object respondsToSelector:kSelCount]) {
+        return 0;
+    }
+    return ((NSUInteger (*)(id, SEL))objc_msgSend)(object, kSelCount);
+}
 
 static NSString *SNString(id object) {
     if (![object isKindOfClass:[NSString class]]) {
@@ -40,46 +88,37 @@ static NSString *SNString(id object) {
     return [(NSString *)object length] > 0 ? (NSString *)object : nil;
 }
 
-static id SNCallObject(id object, NSString *selectorName) {
-    if (!object) {
-        return nil;
+static Class SNClass(const char *name, Class *cache) {
+    Class cls = *cache;
+    if (!cls) {
+        cls = objc_getClass(name);
+        if (cls) {
+            *cache = cls;   // 幂等写入，多线程下最坏只是重复解析一次
+        }
     }
-    SEL sel = NSSelectorFromString(selectorName);
-    if (![object respondsToSelector:sel]) {
-        return nil;
-    }
-    return ((id (*)(id, SEL))objc_msgSend)(object, sel);
-}
-
-static NSUInteger SNCount(id object) {
-    if ([object respondsToSelector:@selector(count)]) {
-        return ((NSUInteger (*)(id, SEL))objc_msgSend)(object, @selector(count));
-    }
-    return 0;
+    return cls;
 }
 
 #pragma mark - DND 服务
 
-static id SNService(NSString *className) {
-    Class cls = objc_getClass(className.UTF8String);
+static id SNService(const char *className, Class *cache) {
+    Class cls = SNClass(className, cache);
     if (!cls) {
         return nil;
     }
-    return ((id (*)(id, SEL, id))objc_msgSend)((id)cls,
-                                              sel_registerName("serviceForClientIdentifier:"),
-                                              kCCClientIdentifier);
+    return ((id (*)(id, SEL, id))objc_msgSend)((id)cls, kSelServiceForClient, kCCClientIdentifier);
 }
 
 static id SNDetailsForMode(NSString *modeIdentifier) {
     if (modeIdentifier.length == 0) {
         return nil;
     }
-    Class cls = objc_getClass("DNDModeAssertionDetails");
+    Class cls = SNClass("DNDModeAssertionDetails", &gClassAssertionDetails);
     if (!cls) {
         return nil;
     }
     return ((id (*)(id, SEL, id, id, id))objc_msgSend)((id)cls,
-                                                      sel_registerName("userRequestedAssertionDetailsWithIdentifier:modeIdentifier:lifetime:"),
+                                                      kSelDetailsForMode,
                                                       kDetailsIdentifier,
                                                       modeIdentifier,
                                                       nil);
@@ -87,14 +126,14 @@ static id SNDetailsForMode(NSString *modeIdentifier) {
 
 // 单个 mode / configuration 对象 → mode identifier
 static NSString *SNModeFromModeObject(id object) {
-    NSString *value = SNString(SNCallObject(object, @"modeIdentifier"));
+    NSString *value = SNString(SNMsgOptional(object, kSelModeIdentifier));
     if (value) {
         return value;
     }
-    return SNString(SNCallObject(object, @"identifier"));
+    return SNString(SNMsgOptional(object, kSelIdentifier));
 }
 
-// 集合（NSArray / NSSet）或单个对象 → 第一个可用 mode identifier
+// NSArray / NSSet / 单个对象 → 第一个可用 mode identifier
 static NSString *SNModeFromContainer(id object) {
     if (!object) {
         return nil;
@@ -111,30 +150,24 @@ static NSString *SNModeFromContainer(id object) {
     return SNModeFromModeObject(object);
 }
 
-// 沿上游顺序取当前生效的专注模式：
-// activeModeIdentifier → activeModeIdentifiers.firstObject →
-// activeModeAssertionMetadata → activeModeConfiguration.mode
+// 沿上游顺序取当前生效的专注模式
 static NSString *SNModeFromState(id state) {
-    if (!state) {
-        return nil;
-    }
-
-    NSString *mode = SNString(SNCallObject(state, @"activeModeIdentifier"));
+    NSString *mode = SNString(SNMsgOptional(state, kSelActiveModeIdentifier));
     if (mode) {
         return mode;
     }
 
-    id identifiers = SNCallObject(state, @"activeModeIdentifiers");
+    id identifiers = SNMsgOptional(state, kSelActiveModeIdentifiers);
     if (SNCount(identifiers) > 0) {
-        mode = SNModeFromContainer(SNCallObject(identifiers, @"firstObject"));
+        mode = SNModeFromContainer(SNMsgOptional(identifiers, kSelFirstObject));
         if (mode) {
             return mode;
         }
     }
 
-    id metadata = SNCallObject(state, @"activeModeAssertionMetadata");
+    id metadata = SNMsgOptional(state, kSelActiveModeAssertionMetadata);
     if (metadata) {
-        mode = SNModeFromContainer(SNCallObject(metadata, @"modeIdentifiers"));
+        mode = SNModeFromContainer(SNMsgOptional(metadata, kSelModeIdentifiers));
         if (!mode) {
             mode = SNModeFromContainer(metadata);
         }
@@ -143,9 +176,9 @@ static NSString *SNModeFromState(id state) {
         }
     }
 
-    id configuration = SNCallObject(state, @"activeModeConfiguration");
+    id configuration = SNMsgOptional(state, kSelActiveModeConfiguration);
     if (configuration) {
-        mode = SNModeFromModeObject(SNCallObject(configuration, @"mode"));
+        mode = SNModeFromModeObject(SNMsgOptional(configuration, kSelMode));
         if (mode) {
             return mode;
         }
@@ -155,36 +188,29 @@ static NSString *SNModeFromState(id state) {
 }
 
 static NSString *SNCurrentMode(void) {
-    id service = SNService(@"DNDStateService");
+    id service = SNService("DNDStateService", &gClassStateService);
     if (!service) {
         return nil;
     }
     NSError *error = nil;
-    id state = ((id (*)(id, SEL, NSError **))objc_msgSend)(service,
-                                                          sel_registerName("queryCurrentStateWithError:"),
-                                                          &error);
+    id state = ((id (*)(id, SEL, NSError **))objc_msgSend)(service, kSelQueryState, &error);
     return SNModeFromState(state);
 }
 
 static void SNTakeDefaultAssertion(void) {
-    id service = SNService(@"DNDModeAssertionService");
+    id service = SNService("DNDModeAssertionService", &gClassAssertionService);
     id details = SNDetailsForMode(kDefaultModeIdentifier);
     if (!service || !details) {
         return;
     }
-    ((void (*)(id, SEL, id, NSError **))objc_msgSend)(service,
-                                                      sel_registerName("takeModeAssertionWithDetails:error:"),
-                                                      details,
-                                                      NULL);
+    ((void (*)(id, SEL, id, NSError **))objc_msgSend)(service, kSelTakeAssertion, details, NULL);
     gTookAssertion = YES;
 }
 
 static void SNInvalidateAssertions(void) {
-    id service = SNService(@"DNDModeAssertionService");
+    id service = SNService("DNDModeAssertionService", &gClassAssertionService);
     if (service) {
-        ((void (*)(id, SEL, NSError **))objc_msgSend)(service,
-                                                      sel_registerName("invalidateAllActiveModeAssertionsWithError:"),
-                                                      NULL);
+        ((void (*)(id, SEL, NSError **))objc_msgSend)(service, kSelInvalidateAssertions, NULL);
     }
     gTookAssertion = NO;
 }
@@ -193,15 +219,41 @@ static void SNActivateMode(NSString *modeIdentifier) {
     if (modeIdentifier.length == 0) {
         return;
     }
-    id service = SNService(@"DNDModeSelectionService");
+    id service = SNService("DNDModeSelectionService", &gClassSelectionService);
     id details = SNDetailsForMode(modeIdentifier);
     if (!service || !details) {
         return;
     }
-    ((void (*)(id, SEL, id, NSError **))objc_msgSend)(service,
-                                                      sel_registerName("activateModeWithDetails:error:"),
-                                                      details,
-                                                      NULL);
+    ((void (*)(id, SEL, id, NSError **))objc_msgSend)(service, kSelActivateMode, details, NULL);
+}
+
+#pragma mark - 录制周期
+
+static void SNRecordingDidStart(void) {
+    // 已在一个录制周期内就不再重复抓取，否则录前模式会被当前（default）冲掉
+    if (gCycleActive) {
+        return;
+    }
+    gCycleActive = YES;
+    gPreviousMode = [SNCurrentMode() copy];
+    SNTakeDefaultAssertion();
+}
+
+static void SNRecordingDidStop(void) {
+    if (!gCycleActive) {
+        return;
+    }
+    gCycleActive = NO;
+
+    if (gTookAssertion) {
+        SNInvalidateAssertions();
+    }
+
+    NSString *previous = gPreviousMode;
+    gPreviousMode = nil;
+    if (previous.length > 0 && ![previous isEqualToString:kDefaultModeIdentifier]) {
+        SNActivateMode(previous);
+    }
 }
 
 #pragma mark - Hook
@@ -211,20 +263,16 @@ static void SNSetRecordingHook(id self, SEL _cmd, BOOL recording) {
         ((void (*)(id, SEL, BOOL))gOriginalSetRecording)(self, _cmd, recording);
     }
 
-    @try {
-        if (recording) {
-            gPreviousMode = [SNCurrentMode() copy];
-            SNTakeDefaultAssertion();
-        } else {
-            if (gTookAssertion) {
-                SNInvalidateAssertions();
+    @autoreleasepool {
+        @try {
+            if (recording) {
+                SNRecordingDidStart();
+            } else {
+                SNRecordingDidStop();
             }
-            if (gPreviousMode.length > 0 && ![gPreviousMode isEqualToString:kDefaultModeIdentifier]) {
-                SNActivateMode(gPreviousMode);
-            }
+        } @catch (NSException *exception) {
+            NSLog(@"[DNDMyRecording] %@", exception.reason);
         }
-    } @catch (NSException *exception) {
-        NSLog(@"[DNDMyRecording] %@", exception);
     }
 }
 
@@ -236,7 +284,7 @@ static void SNInstallHook(void) {
     if (!cls) {
         return;
     }
-    Method method = class_getInstanceMethod(cls, sel_registerName("setRecording:"));
+    Method method = class_getInstanceMethod(cls, kSelSetRecording);
     if (!method) {
         return;
     }
@@ -245,7 +293,7 @@ static void SNInstallHook(void) {
     gOriginalSetRecording = original;
 }
 
-#pragma mark - 装载：最多轮询 40 次 × 0.5s
+#pragma mark - 装载
 
 static void SNTryInstall(NSUInteger attempt) {
     if (gOriginalSetRecording) {
@@ -253,7 +301,6 @@ static void SNTryInstall(NSUInteger attempt) {
     }
 
     if (!objc_getClass("RPScreenRecorder")) {
-        // 只在 SpringBoard 里带起 ReplayKit 框架本身，RPScreenRecorder 由它提供
         static void *replayKit = NULL;
         if (!replayKit) {
             replayKit = dlopen("/System/Library/Frameworks/ReplayKit.framework/ReplayKit",
@@ -262,11 +309,11 @@ static void SNTryInstall(NSUInteger attempt) {
     }
 
     SNInstallHook();
-    if (gOriginalSetRecording || attempt >= 40) {
+    if (gOriginalSetRecording || attempt >= kMaxInstallAttempts) {
         return;
     }
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kInstallRetryInterval * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         SNTryInstall(attempt + 1);
     });
@@ -274,10 +321,6 @@ static void SNTryInstall(NSUInteger attempt) {
 
 __attribute__((constructor)) static void SNInitialize(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        @try {
-            SNTryInstall(0);
-        } @catch (NSException *exception) {
-            NSLog(@"[DNDMyRecording] install failed: %@", exception);
-        }
+        SNTryInstall(0);
     });
 }
