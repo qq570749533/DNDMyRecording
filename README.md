@@ -1,57 +1,55 @@
-# DNDMyRecording 1.3.4（重编译修复版）
+# DNDMyRecording 1.3.6
 
-录屏时自动开勿扰，停止后撤销勿扰并切回录屏前的专注模式。原包在 Dopamine / roothide 上装完直接安全模式，这个版本按原二进制逐指令还原后重编译。
+录屏时自动开勿扰，停止后撤销勿扰并切回录屏前的专注模式。原包在 Dopamine / roothide 上装完直接安全模式，这个版本按原二进制逐指令还原后重编译，源码按职责拆成四层。
 
 ## 原包为什么安全模式
 
 | 检查 | 原包 `com.wkk.dndmyrecording_1.3` |
 |---|---|
 | Mach-O | fat，两个**完全重复的 arm64e 切片**（subtype `0x0` + `0x2`），169,888 B 里约 100 KB 是冗余 |
-| 代码签名 | `codeLimit` 内 **18/18 页哈希对不上**（sha256 / sha1 都不匹配）→ 签名在改包后被破坏且没重签 |
+| 代码签名 | `codeLimit` 内 **18/18 页哈希对不上**（sha256 / sha1 都不匹配）→ 改包后没重签 |
 | 依赖声明 | `Pre-Depends: rootless-compat (>= 0.9)`，roothide 上无对应包 |
 | 加载方式 | 在 SpringBoard 里直接 `-load` ControlCenter 的 `ReplayKitModule.bundle` |
 
-签名失效是致命项：roothide 的注入链在 dlopen 阶段就会判非法，SpringBoard 随之被杀，Substrate 进安全模式。
+签名失效是致命项：注入链在 dlopen 阶段就判非法，SpringBoard 被杀，随后进安全模式。
 
-## 这一版做了什么
+## 源码结构
 
-1. **按反汇编还原逻辑**，不猜行为。所有 selector、私有类名、字符串常量与原包一致：
-   - 客户端标识 `com.apple.donotdisturb.control-center.module`
-   - 断言标识 `com.apple.control-center.manual-toggle`
-   - 默认模式 `com.apple.donotdisturb.mode.default`
-   - 服务类 `DNDStateService` / `DNDModeAssertionService` / `DNDModeSelectionService` / `DNDModeAssertionDetails`
-2. **换掉 CC bundle 加载**：只 dlopen `ReplayKit.framework` 拿 `RPScreenRecorder`，不把 ControlCenter 模块塞进 SpringBoard。
-3. **全部加防护**：`objc_getClass` / `class_getInstanceMethod` / service / details 一律判空，hook 主体与初始化各包一层 `@try`，异常只打日志。
-4. **单切片 arm64e**，构建时 `ldid -S` 重签（本地核对 17/17 页签名有效），带 `.roothidepatch` 软链让 AutoPatches 重定位 chained fixups。
-5. 去掉 `rootless-compat` 预依赖；包内路径只有 `Library/...`，不写死 `/var/jb`。
+```
+DNDConstants.h/.m      固定字符串（客户端标识、断言标识、默认模式、重试参数）
+DNDRuntime.h/.m        运行时层：SEL 表、消息发送、类缓存、服务获取
+DNDNotDisturb.h/.m     勿扰服务层：读当前模式 / 取断言 / 撤断言 / 恢复模式
+DNDRecordingHook.h/.m  录制状态层：setRecording: hook、录制周期状态机、装载重试
+DNDEntry.m             入口：初始化 SEL、dlopen ReplayKit、主队列排队装 hook
+```
 
-## 行为对照
+分层原则：下层不知道上层的存在。`DNDRuntime` 只解决“怎么调”，`DNDNotDisturb` 只解决“调什么”，`DNDRecordingHook` 只解决“什么时候调”，`DNDEntry` 只做装配。
+
+## 行为对照（与上游一致）
 
 | 时机 | 动作 |
 |---|---|
-| 装载 | 主队列异步启动，最多轮询 40 次 × 0.5s 等 `RPScreenRecorder` 出现，命中后 hook `-[RPScreenRecorder setRecording:]` |
-| 开录 `recording = YES` | 先调原实现 → 按 `activeModeIdentifier` → `activeModeIdentifiers.firstObject` → `activeModeAssertionMetadata` → `activeModeConfiguration.mode` 顺序取当前模式存下 → 对 default 模式取一条断言 |
-| 停录 `recording = NO` | 先调原实现 → 若本插件取过断言则 `invalidateAllActiveModeAssertionsWithError:` → 录前模式非空且不是 default 时重新激活它 |
+| 装载 | 主队列异步启动，最多 40 次 × 0.5s 等 `RPScreenRecorder` 出现，命中后 hook `-[RPScreenRecorder setRecording:]` |
+| 开录 | 先调原实现 → 按 `activeModeIdentifier` → `activeModeIdentifiers.firstObject` → `activeModeAssertionMetadata` → `activeModeConfiguration.mode` 取当前模式存下 → 对 default 模式取一条断言 |
+| 停录 | 先调原实现 → 若本插件取过断言则撤销 → 录前模式非空且非 default 时重新激活 |
 
-## 1.3.5 的代码优化
+字符串与上游逐字一致：客户端标识 `com.apple.donotdisturb.control-center.module`、断言标识 `com.apple.control-center.manual-toggle`、默认模式 `com.apple.donotdisturb.mode.default`。
 
-| 项 | 1.3.4 | 1.3.5 |
-|---|---|---|
-| SEL | 每次调用 `NSSelectorFromString`（字符串解析） | constructor 里一次性取好，热路径直接用 |
-| 类查找 | 每次 `objc_getClass` + `NSString.UTF8String` | 首次解析成功后缓存（未加载的类不缓存，下轮还会重试） |
-| hook 主体 | 只有 `@try` | 加 `@autoreleasepool`，异常只取 `reason`，减少临时对象与日志开销 |
-| 状态机 | 无 | `gCycleActive` 记录录制周期：重复的开录信号不再覆盖已保存的录前模式（上游会把「工作」冲成 default 导致停录切不回去）；停录用完即清 `gPreviousMode`，避免异常 stop 事件误激活旧模式 |
-| 打包 | 固定带 `.roothidepatch` | 按 `otool` 实测结果决定是否加软链 |
+## 相比上游的改动
+
+1. 不 load ControlCenter 的 `ReplayKitModule.bundle`，改为 dlopen `ReplayKit.framework`，只取 `RPScreenRecorder`，不把 CC 模块塞进 SpringBoard。
+2. SEL 在 constructor 里一次性取好，类解析成功后缓存，热路径零字符串解析。
+3. service / class / method 一律判空，hook 主体加 `@autoreleasepool` 与 `@try`，异常只打日志。
+4. 录制周期状态机：重复的开录信号不再覆盖已保存的录前模式（上游会把「工作」等模式冲成 default，停录后切不回去）。
+5. 单切片 arm64e + 构建时 ldid 重签。
 
 ## 关于 .roothidepatch 软链
 
-**不是所有包都必须，取决于二进制里有没有 chained fixups。**
+这个包**不需要**，因为它是经典 bind 表（`LC_DYLD_INFO_ONLY`，无 `LC_DYLD_CHAINED_FIXUPS`），`__DATA` 指针由 dyld 正常绑定，rootful / rootless / roothide 通吃。
 
-- 有 `LC_DYLD_CHAINED_FIXUPS`（本包就有）：roothide 上必须有同名软链 `DNDMyRecordingFix.dylib.roothidepatch -> /usr/lib/DynamicPatches/AutoPatches.dylib`，否则 `__DATA` 指针不会被重定位，加载即崩。这正是上游 Senri 那个 `Senri_CN.dylib` 一进设置就崩的原因。
-- 经典 bind 表（无 chained fixups）：软链完全不需要，rootful / rootless / roothide 通吃。
-- 在 rootful / rootless 上，这个软链不会被任何进程读取（Substrate 只扫 `*.dylib`），等于不存在。
+规则本身没变：**软链是否必须，只看二进制有没有 chained fixups**。带 chained fixups 就必须有同名软链 `xxx.dylib.roothidepatch -> /usr/lib/DynamicPatches/AutoPatches.dylib`，否则 roothide 不触发 AutoPatches 重定位，加载即崩；不带则完全不需要，rootful/rootless 上更是没人读它。
 
-想彻底去掉软链只能让链接器产出经典 bind 表。实测 Xcode 26 的新链接器（ld-prime）对 iOS 13.4+ 默认强制 chained fixups，`-Wl,-no_fixup_chains` 被忽略，把 deployment target 降到 13.0 也无效；只剩换回旧 ld64 一条路，为一个几十字节的软链换链接器不划算，所以保持“有 chained fixups 就自动附带软链”的做法。
+要产出经典 bind 表只能靠旧链接器：Xcode 26 的新链接器 ld-prime 对 iOS 13.4+ 默认强制 chained fixups，`-no_fixup_chains` 与调低 deployment target 都无效。`build.sh` 的取舍是优先 `-Wl,-ld_classic`，失败自动回退默认链接器；`otool` 实测有 chained fixups 才补软链。
 
 ## 编译
 
@@ -66,4 +64,4 @@ CI：`.github/workflows/build.yml`（macos-latest，`brew install ldid dpkg` →
 
 ## 安装
 
-直接装本 deb。包标识仍是 `com.wkk.dndmyrecording`，Sileo 会当作 1.3.3 → 1.3.4 升级覆盖，不会和原包并存。
+直接装本 deb。包标识仍是 `com.wkk.dndmyrecording`，Sileo 会当作 1.3.x → 1.3.6 升级覆盖，不会和原包并存。
