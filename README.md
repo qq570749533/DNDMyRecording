@@ -33,6 +33,26 @@
 | 开录 `recording = YES` | 先调原实现 → 按 `activeModeIdentifier` → `activeModeIdentifiers.firstObject` → `activeModeAssertionMetadata` → `activeModeConfiguration.mode` 顺序取当前模式存下 → 对 default 模式取一条断言 |
 | 停录 `recording = NO` | 先调原实现 → 若本插件取过断言则 `invalidateAllActiveModeAssertionsWithError:` → 录前模式非空且不是 default 时重新激活它 |
 
+## 1.3.5 的代码优化
+
+| 项 | 1.3.4 | 1.3.5 |
+|---|---|---|
+| SEL | 每次调用 `NSSelectorFromString`（字符串解析） | constructor 里一次性取好，热路径直接用 |
+| 类查找 | 每次 `objc_getClass` + `NSString.UTF8String` | 首次解析成功后缓存（未加载的类不缓存，下轮还会重试） |
+| hook 主体 | 只有 `@try` | 加 `@autoreleasepool`，异常只取 `reason`，减少临时对象与日志开销 |
+| 状态机 | 无 | `gCycleActive` 记录录制周期：重复的开录信号不再覆盖已保存的录前模式（上游会把「工作」冲成 default 导致停录切不回去）；停录用完即清 `gPreviousMode`，避免异常 stop 事件误激活旧模式 |
+| 打包 | 固定带 `.roothidepatch` | 按 `otool` 实测结果决定是否加软链 |
+
+## 关于 .roothidepatch 软链
+
+**不是所有包都必须，取决于二进制里有没有 chained fixups。**
+
+- 有 `LC_DYLD_CHAINED_FIXUPS`（本包就有）：roothide 上必须有同名软链 `DNDMyRecordingFix.dylib.roothidepatch -> /usr/lib/DynamicPatches/AutoPatches.dylib`，否则 `__DATA` 指针不会被重定位，加载即崩。这正是上游 Senri 那个 `Senri_CN.dylib` 一进设置就崩的原因。
+- 经典 bind 表（无 chained fixups）：软链完全不需要，rootful / rootless / roothide 通吃。
+- 在 rootful / rootless 上，这个软链不会被任何进程读取（Substrate 只扫 `*.dylib`），等于不存在。
+
+想彻底去掉软链只能让链接器产出经典 bind 表。实测 Xcode 26 的新链接器（ld-prime）对 iOS 13.4+ 默认强制 chained fixups，`-Wl,-no_fixup_chains` 被忽略，把 deployment target 降到 13.0 也无效；只剩换回旧 ld64 一条路，为一个几十字节的软链换链接器不划算，所以保持“有 chained fixups 就自动附带软链”的做法。
+
 ## 编译
 
 需要 macOS + Xcode（iphoneos SDK）+ `ldid` + `dpkg`：
