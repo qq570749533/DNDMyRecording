@@ -31,6 +31,9 @@ mkdir -p "$ROOT/DEBIAN" "$ROOT/Library/MobileSubstrate/DynamicLibraries"
 cp control "$ROOT/DEBIAN/control"
 cp build/DNDMyRecordingFix.dylib "$ROOT/Library/MobileSubstrate/DynamicLibraries/"
 cp DNDMyRecordingFix.plist "$ROOT/Library/MobileSubstrate/DynamicLibraries/"
+# roothide：链接器产出的 chained fixups 由 AutoPatches 重定位，需配套同名软链
+ln -sfn /usr/lib/DynamicPatches/AutoPatches.dylib \
+	"$ROOT/Library/MobileSubstrate/DynamicLibraries/DNDMyRecordingFix.dylib.roothidepatch"
 chmod 755 "$ROOT/Library/MobileSubstrate/DynamicLibraries/DNDMyRecordingFix.dylib"
 chmod 644 "$ROOT/Library/MobileSubstrate/DynamicLibraries/DNDMyRecordingFix.plist" "$ROOT/DEBIAN/control"
 
