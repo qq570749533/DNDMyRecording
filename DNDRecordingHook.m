@@ -9,9 +9,27 @@
 #import "DNDRuntime.h"
 
 static IMP sOriginalSetRecording = NULL;
+
+// 以下状态只在 DNDWorkQueue() 上读写，天然串行，不需要额外加锁
 static BOOL sCycleActive = NO;
 static BOOL sTookAssertion = NO;
 static NSString *sPreviousMode = nil;
+
+#pragma mark - 工作队列
+
+/// 勿扰操作都走这条串行队列：
+/// 1) 不阻塞调用 setRecording: 的那条线程（查状态/取断言/撤断言都是同步 XPC）；
+/// 2) 串行保证「开录 → 停录」的处理顺序与事件顺序一致；
+/// 3) 状态变量由队列串行保护，省掉锁。
+static dispatch_queue_t DNDWorkQueue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("com.wkk.dndmyrecording.work", DISPATCH_QUEUE_SERIAL);
+        dispatch_set_target_queue(queue, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    });
+    return queue;
+}
 
 #pragma mark - 录制周期
 
@@ -22,10 +40,15 @@ static void DNDRecordingDidStart(void) {
     }
     sCycleActive = YES;
 
-    sPreviousMode = [DNDCurrentModeIdentifier() copy];
-    if (DNDTakeDefaultModeAssertion()) {
-        sTookAssertion = YES;
+    NSString *current = [DNDCurrentModeIdentifier() copy];
+    sPreviousMode = current;
+
+    // 录屏前已经是勿扰/专注模式：状态本来就对，省掉取断言，停录时也不必撤
+    if (current && [current isEqualToString:DNDDefaultModeIdentifier]) {
+        sTookAssertion = NO;
+        return;
     }
+    sTookAssertion = DNDTakeDefaultModeAssertion();
 }
 
 static void DNDRecordingDidStop(void) {
@@ -45,13 +68,7 @@ static void DNDRecordingDidStop(void) {
     }
 }
 
-#pragma mark - Hook
-
-static void DNDSetRecordingHook(id self, SEL _cmd, BOOL recording) {
-    if (sOriginalSetRecording) {
-        ((void (*)(id, SEL, BOOL))sOriginalSetRecording)(self, _cmd, recording);
-    }
-
+static void DNDHandleRecordingChange(BOOL recording) {
     @autoreleasepool {
         @try {
             if (recording) {
@@ -63,6 +80,19 @@ static void DNDSetRecordingHook(id self, SEL _cmd, BOOL recording) {
             NSLog(@"[DNDMyRecording] %@", exception.reason);
         }
     }
+}
+
+#pragma mark - Hook
+
+static void DNDSetRecordingHook(id self, SEL _cmd, BOOL recording) {
+    // 先还原系统行为；勿扰的读写全部推到工作队列，录制路径不等 XPC 返回
+    if (sOriginalSetRecording) {
+        ((void (*)(id, SEL, BOOL))sOriginalSetRecording)(self, _cmd, recording);
+    }
+
+    dispatch_async(DNDWorkQueue(), ^{
+        DNDHandleRecordingChange(recording);
+    });
 }
 
 static BOOL DNDInstallHook(void) {
@@ -96,9 +126,12 @@ void DNDInstallRecordingHookWhenReady(void) {
             DNDInstallHook();
         }
     }
+    if (sOriginalSetRecording) {
+        return;
+    }
 
     static NSUInteger attempt = 0;
-    if (sOriginalSetRecording || attempt >= DNDMaxInstallAttempts) {
+    if (attempt >= DNDMaxInstallAttempts) {
         return;
     }
     attempt++;

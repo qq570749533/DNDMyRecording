@@ -18,7 +18,7 @@ link() {
 		-dynamiclib \
 		-fobjc-arc \
 		-fobjc-exceptions \
-		-O2 -fvisibility=hidden -Wall \
+		-Os -fvisibility=hidden -Wall \
 		-Wl,-no_fixup_chains \
 		"$@" \
 		-Wl,-dead_strip \
