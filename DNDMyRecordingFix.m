@@ -20,6 +20,7 @@
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <dlfcn.h>
 
 static NSString *const kCCClientIdentifier = @"com.apple.donotdisturb.control-center.module";
