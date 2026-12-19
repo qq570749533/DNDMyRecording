@@ -31,24 +31,44 @@ static NSString *const kDefaultModeIdentifier = @"com.apple.donotdisturb.mode.de
 static const NSUInteger kMaxInstallAttempts = 40;
 static const NSTimeInterval kInstallRetryInterval = 0.5;
 
-// 编译期 selref，运行时零解析
-static SEL const kSelServiceForClient = @selector(serviceForClientIdentifier:);
-static SEL const kSelDetailsForMode = @selector(userRequestedAssertionDetailsWithIdentifier:modeIdentifier:lifetime:);
-static SEL const kSelQueryState = @selector(queryCurrentStateWithError:);
-static SEL const kSelTakeAssertion = @selector(takeModeAssertionWithDetails:error:);
-static SEL const kSelInvalidateAssertions = @selector(invalidateAllActiveModeAssertionsWithError:);
-static SEL const kSelActivateMode = @selector(activateModeWithDetails:error:);
-static SEL const kSelActiveModeIdentifier = @selector(activeModeIdentifier);
-static SEL const kSelActiveModeIdentifiers = @selector(activeModeIdentifiers);
-static SEL const kSelActiveModeAssertionMetadata = @selector(activeModeAssertionMetadata);
-static SEL const kSelModeIdentifiers = @selector(modeIdentifiers);
-static SEL const kSelActiveModeConfiguration = @selector(activeModeConfiguration);
-static SEL const kSelMode = @selector(mode);
-static SEL const kSelModeIdentifier = @selector(modeIdentifier);
-static SEL const kSelIdentifier = @selector(identifier);
-static SEL const kSelFirstObject = @selector(firstObject);
-static SEL const kSelCount = @selector(count);
-static SEL const kSelSetRecording = @selector(setRecording:);
+// SEL 在 constructor 里一次性取好，热路径直接用
+static SEL kSelServiceForClient;
+static SEL kSelDetailsForMode;
+static SEL kSelQueryState;
+static SEL kSelTakeAssertion;
+static SEL kSelInvalidateAssertions;
+static SEL kSelActivateMode;
+static SEL kSelActiveModeIdentifier;
+static SEL kSelActiveModeIdentifiers;
+static SEL kSelActiveModeAssertionMetadata;
+static SEL kSelModeIdentifiers;
+static SEL kSelActiveModeConfiguration;
+static SEL kSelMode;
+static SEL kSelModeIdentifier;
+static SEL kSelIdentifier;
+static SEL kSelFirstObject;
+static SEL kSelCount;
+static SEL kSelSetRecording;
+
+static void SNPrepareSelectors(void) {
+	kSelServiceForClient = @selector(serviceForClientIdentifier:);
+	kSelDetailsForMode = @selector(userRequestedAssertionDetailsWithIdentifier:modeIdentifier:lifetime:);
+	kSelQueryState = @selector(queryCurrentStateWithError:);
+	kSelTakeAssertion = @selector(takeModeAssertionWithDetails:error:);
+	kSelInvalidateAssertions = @selector(invalidateAllActiveModeAssertionsWithError:);
+	kSelActivateMode = @selector(activateModeWithDetails:error:);
+	kSelActiveModeIdentifier = @selector(activeModeIdentifier);
+	kSelActiveModeIdentifiers = @selector(activeModeIdentifiers);
+	kSelActiveModeAssertionMetadata = @selector(activeModeAssertionMetadata);
+	kSelModeIdentifiers = @selector(modeIdentifiers);
+	kSelActiveModeConfiguration = @selector(activeModeConfiguration);
+	kSelMode = @selector(mode);
+	kSelModeIdentifier = @selector(modeIdentifier);
+	kSelIdentifier = @selector(identifier);
+	kSelFirstObject = @selector(firstObject);
+	kSelCount = @selector(count);
+	kSelSetRecording = @selector(setRecording:);
+}
 
 static IMP gOriginalSetRecording = NULL;
 static BOOL gCycleActive = NO;
@@ -320,6 +340,7 @@ static void SNTryInstall(NSUInteger attempt) {
 }
 
 __attribute__((constructor)) static void SNInitialize(void) {
+    SNPrepareSelectors();
     dispatch_async(dispatch_get_main_queue(), ^{
         SNTryInstall(0);
     });
