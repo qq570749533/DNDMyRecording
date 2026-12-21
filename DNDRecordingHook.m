@@ -76,8 +76,8 @@ static void DNDHandleRecordingChange(BOOL recording) {
             } else {
                 DNDRecordingDidStop();
             }
-        } @catch (NSException *exception) {
-            NSLog(@"[DNDMyRecording] %@", exception.reason);
+        } @catch (__unused NSException *exception) {
+            // 吞掉私有调用异常，不逃逸进 hook 生命周期
         }
     }
 }
