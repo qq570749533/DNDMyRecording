@@ -13,7 +13,7 @@ mkdir -p build
 link() {
 	xcrun --sdk iphoneos clang \
 		-arch arm64e \
-		-miphoneos-version-min=13.0 \
+		-miphoneos-version-min=14.0 \
 		-isysroot "$SDK" \
 		-dynamiclib \
 		-fobjc-arc \

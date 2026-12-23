@@ -1,6 +1,6 @@
 Package: com.wkk.dndmyrecording
 Name: DNDMyRecording
-Version: 1.3.7
+Version: 1.3.8
 Architecture: iphoneos-arm64e
 Description: 录屏时自动开勿扰；停止后撤销勿扰并切回录屏前的专注模式
 Maintainer: gilshahar7, 0xkuj

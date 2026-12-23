@@ -141,7 +141,3 @@ void DNDInstallRecordingHookWhenReady(void) {
         DNDInstallRecordingHookWhenReady();
     });
 }
-
-BOOL DNDRecordingHookInstalled(void) {
-    return sOriginalSetRecording != NULL;
-}

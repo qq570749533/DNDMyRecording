@@ -1,4 +1,4 @@
-# DNDMyRecording 1.3.7
+# DNDMyRecording 1.3.8
 
 录屏时自动开勿扰，停止后撤销勿扰并切回录屏前的专注模式。原包在 Dopamine / roothide 上装完直接安全模式，这个版本按原二进制逐指令还原后重编译，源码按职责拆成四层。
 
@@ -55,6 +55,16 @@ DNDEntry.m             入口：初始化 SEL、dlopen ReplayKit、主队列排�
 
 工作队列是 utility QoS 的 `DISPATCH_QUEUE_SERIAL`，勿扰读写延迟几十毫秒不影响观感，但不会再卡 SpringBoard 的录制路径。
 
+## 1.3.8 的清理项
+
+行为与 1.3.7 完全等价，只做静态清理，不改钩子集合、不改匹配规则：
+
+| 项 | 改动 |
+|---|---|
+| 最低系统版本 | `build.sh` 编译下限对齐 control 的 `firmware (>= 14.0)`（原为 13.0） |
+| 死符号 | 删除全包未调用的 `DNDRecordingHookInstalled()` 导出函数 |
+| 发布版探针 | 异常分支日志探针已移除（上一提交），私有调用异常静默吞掉、不逃逸进 hook 生命周期 |
+
 ## 关于 .roothidepatch 软链
 
 这个包**不需要**，因为它是经典 bind 表（`LC_DYLD_INFO_ONLY`，无 `LC_DYLD_CHAINED_FIXUPS`），`__DATA` 指针由 dyld 正常绑定，rootful / rootless / roothide 通吃。
@@ -76,4 +86,4 @@ CI：`.github/workflows/build.yml`（macos-latest，`brew install ldid dpkg` →
 
 ## 安装
 
-直接装本 deb。包标识仍是 `com.wkk.dndmyrecording`，Sileo 会当作 1.3.x → 1.3.6 升级覆盖，不会和原包并存。
+直接装本 deb。包标识仍是 `com.wkk.dndmyrecording`，Sileo 会当作 1.3.x → 1.3.7 升级覆盖，不会和原包并存。
