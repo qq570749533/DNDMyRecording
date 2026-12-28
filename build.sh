@@ -1,5 +1,5 @@
 #!/bin/bash
-# 本地/CI 通用：macOS + Xcode（iphoneos SDK）+ ldid + dpkg-deb
+# 本地/CI 通用：macOS + Xcode（iphoneos SDK）+ 系统 codesign + scripts/pack-deb.sh（免 brew）
 set -e
 cd "$(dirname "$0")"
 
@@ -32,9 +32,9 @@ if ! link -Wl,-ld_classic; then
 	link
 fi
 
-ldid -S "$OUT_DYLIB"
+# strip 会破坏签名，故先 strip 再用系统 codesign ad-hoc SHA256 签名（代替 ldid -S，无 entitlements）
 strip -x "$OUT_DYLIB" || true
-ldid -S "$OUT_DYLIB"
+codesign -f -s - --digest-algorithm sha256 -i DNDMyRecordingFix.dylib "$OUT_DYLIB"
 
 ROOT=build/root
 rm -rf "$ROOT"
@@ -56,6 +56,7 @@ fi
 
 OUT="com.wkk.dndmyrecording_${VERSION}_iphoneos-arm64e.deb"
 rm -f *.deb
-dpkg-deb -b --root-owner-group "$ROOT" "$OUT"
+# 免 dpkg-deb（原默认 zstd 压缩）：tar(xz -9, root:root) + 手写 ar，
+# 输出到仓库根目录，文件名不变
+STAGE_DIR="$ROOT" OUT_DIR=. sh scripts/pack-deb.sh
 echo "built: $OUT"
-dpkg-deb -c "$OUT"
