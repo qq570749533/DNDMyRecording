@@ -50,5 +50,8 @@ FOUNDATION_EXPORT NSString *DNDString(id object);
 /// 解析类并缓存；解析失败不缓存，下次还会再试
 FOUNDATION_EXPORT Class DNDClass(NSString *className, Class *cache);
 
-/// 取 DND 私有服务实例（serviceForClientIdentifier:）
+/// 取 DND 私有服务实例（serviceForClientIdentifier:，默认客户端标识）
 FOUNDATION_EXPORT id DNDService(NSString *className, Class *cache);
+
+/// 同上，指定客户端标识（断言服务用自有标识）
+FOUNDATION_EXPORT id DNDServiceForClient(NSString *className, Class *cache, NSString *clientIdentifier);

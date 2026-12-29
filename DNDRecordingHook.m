@@ -26,7 +26,7 @@ static dispatch_queue_t DNDWorkQueue(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         queue = dispatch_queue_create("com.wkk.dndmyrecording.work", DISPATCH_QUEUE_SERIAL);
-        dispatch_set_target_queue(queue, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        dispatch_set_target_queue(queue, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
     });
     return queue;
 }
@@ -38,32 +38,42 @@ static void DNDRecordingDidStart(void) {
     if (sCycleActive) {
         return;
     }
-    sCycleActive = YES;
-
     NSString *current = [DNDCurrentModeIdentifier() copy];
-    sPreviousMode = current;
 
-    // 录屏前已经是勿扰/专注模式：状态本来就对，省掉取断言，停录时也不必撤
+    // 录屏前已经是默认勿扰（多半用户手动开的）：不取断言，停录时也不撤，用户状态原样保留
     if (current && [current isEqualToString:DNDDefaultModeIdentifier]) {
+        sPreviousMode = current;
         sTookAssertion = NO;
+        sCycleActive = YES;
         return;
     }
-    sTookAssertion = DNDTakeDefaultModeAssertion();
+    // 上一周期撤断言失败残留的自有断言还在：直接复用，不重复取
+    BOOL took = sTookAssertion || DNDTakeDefaultModeAssertion();
+    sPreviousMode = current;
+    sTookAssertion = took;
+    sCycleActive = YES;
 }
 
 static void DNDRecordingDidStop(void) {
     if (!sCycleActive) {
         return;
     }
-    sCycleActive = NO;
-
-    if (sTookAssertion && DNDInvalidateAssertions()) {
-        sTookAssertion = NO;
+    BOOL invalidated = YES;
+    if (sTookAssertion) {
+        invalidated = DNDInvalidateAssertions();
+        if (invalidated) {
+            sTookAssertion = NO;
+        }
+        // 撤失败保留 sTookAssertion，下一周期复用/再撤，不假装已恢复
     }
+    sCycleActive = NO;
 
     NSString *previous = sPreviousMode;
     sPreviousMode = nil;
-    if (previous.length > 0 && ![previous isEqualToString:DNDDefaultModeIdentifier]) {
+    // 只有自有断言确实撤掉后才恢复录前专注模式；录前无模式/默认勿扰则不做任何恢复，
+    // 录屏期间用户手动开的勿扰（CC client）不受影响、停录后保持
+    if (invalidated && previous.length > 0 &&
+        ![previous isEqualToString:DNDDefaultModeIdentifier]) {
         DNDActivateMode(previous);
     }
 }
@@ -108,8 +118,20 @@ static BOOL DNDInstallHook(void) {
         return NO;
     }
     IMP original = method_getImplementation(method);
-    method_setImplementation(method, (IMP)DNDSetRecordingHook);
+    // 先赋原实现再装 IMP，消除并发线程调 setRecording: 时 orig 为 NULL 的窗口；
+    // 方法若继承自超类，用 class_addMethod 只垫到 RPScreenRecorder 本类，不污染超类
     sOriginalSetRecording = original;
+    Class superCls = class_getSuperclass(cls);
+    Method superMethod = superCls ? class_getInstanceMethod(superCls, DNDSelSetRecording) : NULL;
+    if (superMethod && method_getImplementation(superMethod) == original) {
+        if (!class_addMethod(cls, DNDSelSetRecording, (IMP)DNDSetRecordingHook,
+                             method_getTypeEncoding(method))) {
+            sOriginalSetRecording = NULL;
+            return NO;
+        }
+    } else {
+        method_setImplementation(method, (IMP)DNDSetRecordingHook);
+    }
     return YES;
 }
 

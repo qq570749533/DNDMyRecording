@@ -5,14 +5,19 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 jobs:
   build:
-    runs-on: macos-latest
+    name: Build (intel, 免 brew)
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install tools
-        run: brew install ldid dpkg
 
       - name: Build deb
         run: bash build.sh
@@ -27,3 +32,4 @@ jobs:
         with:
           name: DNDMyRecording-deb
           path: com.wkk.dndmyrecording_*.deb
+          if-no-files-found: error

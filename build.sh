@@ -1,6 +1,6 @@
 #!/bin/bash
-# 本地/CI 通用：macOS + Xcode（iphoneos SDK）+ ldid + dpkg-deb
-set -e
+# 本地/CI 通用：macOS + Xcode（iphoneos SDK），免 brew：codesign 签名 + tar/ar 手工组 deb
+set -eu
 cd "$(dirname "$0")"
 
 VERSION=$(grep '^Version:' control | awk '{print $2}')
@@ -32,9 +32,8 @@ if ! link -Wl,-ld_classic; then
 	link
 fi
 
-ldid -S "$OUT_DYLIB"
-strip -x "$OUT_DYLIB" || true
-ldid -S "$OUT_DYLIB"
+strip -x "$OUT_DYLIB"
+codesign -f -s - --digest-algorithm sha256 -i DNDMyRecordingFix.dylib "$OUT_DYLIB"
 
 ROOT=build/root
 rm -rf "$ROOT"
@@ -55,7 +54,25 @@ else
 fi
 
 OUT="com.wkk.dndmyrecording_${VERSION}_iphoneos-arm64e.deb"
-rm -f *.deb
-dpkg-deb -b --root-owner-group "$ROOT" "$OUT"
+rm -f "$OUT"
+# 免 dpkg-deb：tar + 手写 ar 组装（与 pack-deb.sh 同模板）
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+if tar --version 2>/dev/null | grep -q 'GNU tar'; then TAR_OWN="--owner=0 --group=0"; else TAR_OWN="--uid 0 --gid 0"; fi
+printf '2.0\n' > "$WORK/debian-binary"
+(cd "$ROOT/DEBIAN" && COPYFILE_DISABLE=1 tar $TAR_OWN --format=ustar -cJf "$WORK/control.tar.xz" ./control)
+(cd "$ROOT" && COPYFILE_DISABLE=1 tar $TAR_OWN --format=ustar -cJf "$WORK/data.tar.xz" ./Library)
+python3 - "$OUT" "$WORK/debian-binary" "$WORK/control.tar.xz" "$WORK/data.tar.xz" <<'PY_AR'
+import sys, os
+out, members = sys.argv[1], sys.argv[2:]
+with open(out, 'wb') as fp:
+    fp.write(b'!<arch>\n')
+    for path in members:
+        data = open(path, 'rb').read()
+        header = ('%-16s%-12d%-6d%-6d%-8s%-10d`\n' % (os.path.basename(path), 0, 0, 0, '100644', len(data))).encode()
+        assert len(header) == 60
+        fp.write(header); fp.write(data)
+        if len(data) % 2: fp.write(b'\n')
+PY_AR
 echo "built: $OUT"
-dpkg-deb -c "$OUT"
+ls -la "$OUT"

@@ -20,7 +20,7 @@ static id DNDDetailsForMode(NSString *modeIdentifier) {
         return nil;
     }
     Class cls = DNDClass(@"DNDModeAssertionDetails", &sAssertionDetailsClass);
-    if (!cls) {
+    if (!cls || ![cls respondsToSelector:DNDSelDetailsForMode]) {
         return nil;
     }
     return ((id (*)(id, SEL, id, id, id))objc_msgSend)((id)cls,
@@ -103,28 +103,40 @@ NSString *DNDCurrentModeIdentifier(void) {
     if (!service) {
         return nil;
     }
+    if (![service respondsToSelector:DNDSelQueryState]) {
+        return nil;
+    }
     NSError *error = nil;
     id state = ((id (*)(id, SEL, NSError **))objc_msgSend)(service, DNDSelQueryState, &error);
+    if (error) {
+        return nil;
+    }
     return DNDModeFromState(state);
 }
 
 BOOL DNDTakeDefaultModeAssertion(void) {
-    id service = DNDService(@"DNDModeAssertionService", &sAssertionServiceClass);
+    // 自有 client 取断言：停录 invalidate 只撤自己这条，不碰用户手动勿扰
+    id service = DNDServiceForClient(@"DNDModeAssertionService", &sAssertionServiceClass,
+                                     DNDAssertionClientIdentifier);
     id details = DNDDetailsForMode(DNDDefaultModeIdentifier);
-    if (!service || !details) {
+    if (!service || !details || ![service respondsToSelector:DNDSelTakeAssertion]) {
         return NO;
     }
-    ((void (*)(id, SEL, id, NSError **))objc_msgSend)(service, DNDSelTakeAssertion, details, NULL);
-    return YES;
+    NSError *error = nil;
+    ((void (*)(id, SEL, id, NSError **))objc_msgSend)(service, DNDSelTakeAssertion, details, &error);
+    return error == nil;
 }
 
 BOOL DNDInvalidateAssertions(void) {
-    id service = DNDService(@"DNDModeAssertionService", &sAssertionServiceClass);
-    if (!service) {
+    // 只失效自有 client 的断言（即本插件录屏时取的那条）
+    id service = DNDServiceForClient(@"DNDModeAssertionService", &sAssertionServiceClass,
+                                     DNDAssertionClientIdentifier);
+    if (!service || ![service respondsToSelector:DNDSelInvalidateAssertions]) {
         return NO;
     }
-    ((void (*)(id, SEL, NSError **))objc_msgSend)(service, DNDSelInvalidateAssertions, NULL);
-    return YES;
+    NSError *error = nil;
+    ((void (*)(id, SEL, NSError **))objc_msgSend)(service, DNDSelInvalidateAssertions, &error);
+    return error == nil;
 }
 
 BOOL DNDActivateMode(NSString *modeIdentifier) {
@@ -133,9 +145,10 @@ BOOL DNDActivateMode(NSString *modeIdentifier) {
     }
     id service = DNDService(@"DNDModeSelectionService", &sSelectionServiceClass);
     id details = DNDDetailsForMode(modeIdentifier);
-    if (!service || !details) {
+    if (!service || !details || ![service respondsToSelector:DNDSelActivateMode]) {
         return NO;
     }
-    ((void (*)(id, SEL, id, NSError **))objc_msgSend)(service, DNDSelActivateMode, details, NULL);
-    return YES;
+    NSError *error = nil;
+    ((void (*)(id, SEL, id, NSError **))objc_msgSend)(service, DNDSelActivateMode, details, &error);
+    return error == nil;
 }

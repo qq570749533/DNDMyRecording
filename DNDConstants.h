@@ -7,10 +7,14 @@
 
 #import <Foundation/Foundation.h>
 
-/// DND 私有服务客户端标识（与上游一致，伪装成控制中心勿扰模块）
+/// 状态查询/模式恢复用的客户端标识（沿用控制中心勿扰模块，只读与恢复）
 FOUNDATION_EXPORT NSString *const DNDClientIdentifier;
 
-/// 断言标识（与上游一致）
+/// 断言服务专用自有客户端标识：取/撤断言只动自己这条，
+/// 不再借用 CC 标识后 invalidateAll 误取消用户手动开启的勿扰
+FOUNDATION_EXPORT NSString *const DNDAssertionClientIdentifier;
+
+/// 自有断言标识
 FOUNDATION_EXPORT NSString *const DNDDetailsIdentifier;
 
 /// 系统默认勿扰模式的 mode identifier

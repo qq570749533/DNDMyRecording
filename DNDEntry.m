@@ -15,7 +15,7 @@
 void *DNDOpenRecordingFramework(void) {
     static void *handle = NULL;
     if (!handle) {
-        handle = dlopen(DNDRecordingFrameworkPath.fileSystemRepresentation, RTLD_LAZY | RTLD_GLOBAL);
+        handle = dlopen(DNDRecordingFrameworkPath.fileSystemRepresentation, RTLD_LAZY | RTLD_LOCAL);
     }
     return handle;
 }

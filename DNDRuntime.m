@@ -93,10 +93,17 @@ Class DNDClass(NSString *className, Class *cache) {
     return cls;
 }
 
-id DNDService(NSString *className, Class *cache) {
+id DNDServiceForClient(NSString *className, Class *cache, NSString *clientIdentifier) {
     Class cls = DNDClass(className, cache);
-    if (!cls) {
+    if (!cls || clientIdentifier.length == 0) {
         return nil;
     }
-    return ((id (*)(id, SEL, id))objc_msgSend)((id)cls, DNDSelServiceForClient, DNDClientIdentifier);
+    if (![cls respondsToSelector:DNDSelServiceForClient]) {
+        return nil;
+    }
+    return ((id (*)(id, SEL, id))objc_msgSend)((id)cls, DNDSelServiceForClient, clientIdentifier);
+}
+
+id DNDService(NSString *className, Class *cache) {
+    return DNDServiceForClient(className, cache, DNDClientIdentifier);
 }
