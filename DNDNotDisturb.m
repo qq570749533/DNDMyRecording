@@ -15,7 +15,7 @@ static Class sAssertionDetailsClass = Nil;
 
 #pragma mark - 断言详情
 
-static id DNDDetailsForMode(NSString *modeIdentifier) {
+static id DNDDetailsForModeWithIdentifier(NSString *detailsIdentifier, NSString *modeIdentifier) {
     if (modeIdentifier.length == 0) {
         return nil;
     }
@@ -25,9 +25,13 @@ static id DNDDetailsForMode(NSString *modeIdentifier) {
     }
     return ((id (*)(id, SEL, id, id, id))objc_msgSend)((id)cls,
                                                       DNDSelDetailsForMode,
-                                                      DNDDetailsIdentifier,
+                                                      detailsIdentifier,
                                                       modeIdentifier,
                                                       nil);
+}
+
+static id DNDDetailsForMode(NSString *modeIdentifier) {
+    return DNDDetailsForModeWithIdentifier(DNDDetailsIdentifier, modeIdentifier);
 }
 
 #pragma mark - 模式解析
@@ -114,29 +118,79 @@ NSString *DNDCurrentModeIdentifier(void) {
     return DNDModeFromState(state);
 }
 
-BOOL DNDTakeDefaultModeAssertion(void) {
-    // 自有 client 取断言：停录 invalidate 只撤自己这条，不碰用户手动勿扰
+// 记录本周期实际取到断言的 client（位掩码），停录只撤这些 client 的断言
+static NSUInteger sAssertionClientsTaken = 0;
+enum { DNDClientOwn = 1 << 0, DNDClientFallback = 1 << 1 };
+
+// 0=被拒/出错 1=已发出但回查未确认生效 2=回查确认已切到默认勿扰
+static int DNDTakeAssertionForClient(NSString *clientIdentifier, NSString *detailsIdentifier) {
     id service = DNDServiceForClient(@"DNDModeAssertionService", &sAssertionServiceClass,
-                                     DNDAssertionClientIdentifier);
-    id details = DNDDetailsForMode(DNDDefaultModeIdentifier);
+                                     clientIdentifier);
+    id details = DNDDetailsForModeWithIdentifier(detailsIdentifier, DNDDefaultModeIdentifier);
     if (!service || !details || ![service respondsToSelector:DNDSelTakeAssertion]) {
-        return NO;
+        return 0;
     }
     NSError *error = nil;
     ((void (*)(id, SEL, id, NSError **))objc_msgSend)(service, DNDSelTakeAssertion, details, &error);
-    return error == nil;
+    if (error) {
+        return 0;
+    }
+    // 取断言可能被服务静默拒绝（自有 client 不在允许名单时 1.3.9 真机失效）：
+    // 回查当前模式确实切到默认勿扰才算成功，否则让上层回退
+    NSString *current = DNDCurrentModeIdentifier();
+    return (current && [current isEqualToString:DNDDefaultModeIdentifier]) ? 2 : 1;
 }
 
-BOOL DNDInvalidateAssertions(void) {
-    // 只失效自有 client 的断言（即本插件录屏时取的那条）
+BOOL DNDTakeDefaultModeAssertion(void) {
+    // 先自有 client：停录 invalidate 只撤自己这条，不碰用户手动勿扰
+    int own = DNDTakeAssertionForClient(DNDAssertionClientIdentifier, DNDDetailsIdentifier);
+    if (own > 0) {
+        // 无论回查是否确认都记账：断言可能已生效只是状态传播慢，停录必须撤掉
+        sAssertionClientsTaken |= DNDClientOwn;
+        if (own == 2) {
+            return YES;
+        }
+    }
+    // 自有 client 被拒/未生效：回退上游已验证的 CC client + manual-toggle 标识。
+    // 录前已是默认勿扰时上层根本不取断言，用户手动勿扰仍不受影响；
+    // 仅录屏期间手动开勿扰这一边缘情况会随停录一并撤掉（与 1.3.8 行为一致）
+    int fallback = DNDTakeAssertionForClient(DNDClientIdentifier, DNDFallbackDetailsIdentifier);
+    if (fallback > 0) {
+        sAssertionClientsTaken |= DNDClientFallback;
+        return YES;
+    }
+    // 回退也被拒但自有断言已发出：仍算已取，停录时撤自有那条
+    return own > 0;
+}
+
+static BOOL DNDInvalidateForClient(NSString *clientIdentifier) {
     id service = DNDServiceForClient(@"DNDModeAssertionService", &sAssertionServiceClass,
-                                     DNDAssertionClientIdentifier);
+                                     clientIdentifier);
     if (!service || ![service respondsToSelector:DNDSelInvalidateAssertions]) {
         return NO;
     }
     NSError *error = nil;
     ((void (*)(id, SEL, NSError **))objc_msgSend)(service, DNDSelInvalidateAssertions, &error);
     return error == nil;
+}
+
+BOOL DNDInvalidateAssertions(void) {
+    BOOL ok = YES;
+    if (sAssertionClientsTaken & DNDClientOwn) {
+        if (DNDInvalidateForClient(DNDAssertionClientIdentifier)) {
+            sAssertionClientsTaken &= ~DNDClientOwn;
+        } else {
+            ok = NO;
+        }
+    }
+    if (sAssertionClientsTaken & DNDClientFallback) {
+        if (DNDInvalidateForClient(DNDClientIdentifier)) {
+            sAssertionClientsTaken &= ~DNDClientFallback;
+        } else {
+            ok = NO;
+        }
+    }
+    return ok;
 }
 
 BOOL DNDActivateMode(NSString *modeIdentifier) {

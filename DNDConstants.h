@@ -17,6 +17,9 @@ FOUNDATION_EXPORT NSString *const DNDAssertionClientIdentifier;
 /// 自有断言标识
 FOUNDATION_EXPORT NSString *const DNDDetailsIdentifier;
 
+/// 回退断言标识（与上游一致，控制中心手动开关）：自有 client 被 DND 服务拒绝时用
+FOUNDATION_EXPORT NSString *const DNDFallbackDetailsIdentifier;
+
 /// 系统默认勿扰模式的 mode identifier
 FOUNDATION_EXPORT NSString *const DNDDefaultModeIdentifier;
 
