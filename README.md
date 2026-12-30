@@ -1,4 +1,16 @@
-# DNDMyRecording 1.3.8
+# DNDMyRecording
+
+DNDMyRecording：录屏时自动开勿扰，停止后撤销并切回原专注模式（thin arm64e / RootHide）
+
+## 基本信息
+
+- 包名：`com.wkk.dndmyrecording`
+- 当前版本：`1.3.10`
+- 架构：`iphoneos-arm64e`
+- 依赖：`mobilesubstrate, firmware (>= 14.0)`
+- 构建：GitHub Actions，Intel 免 brew（macos-15-intel）
+
+## 详细说明
 
 录屏时自动开勿扰，停止后撤销勿扰并切回录屏前的专注模式。原包在 Dopamine / roothide 上装完直接安全模式，这个版本按原二进制逐指令还原后重编译，源码按职责拆成四层。
 
